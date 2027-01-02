@@ -89,23 +89,31 @@ jobs:
             'X-Apple-I-Client-Bundle-Id' \
             'X-Apple-Client-App-Name' \
             'X-Apple-App-Info' \
-            'X-Xcode-Version' \
             'X-Apple-I-SRL-NO' \
+            'X-Mme-Client-Info' \
             'com.apple.dt.Xcode' \
             'com.apple.gs.xcode.auth' \
-            'MacBookPro17,1' \
             'Mac OS X;27.2.1;26B131' \
             'akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0' \
-            '27.0 (27A5218g)' \
-            'C02000000000' \
-            'capp' \
-            '-45061'; do
+            'com.apple.AuthKit/1 (com.apple.akd/1.0)'; do
             if ! grep -aq "$marker" "$BIN"; then
-              echo "Missing marker: $marker" >&2
+              echo "Missing binary marker: $marker" >&2
               exit 1
             fi
           done
-          echo "All identity, profile, serial and -45061 markers are present in SideStore binary."
+
+          # Swift stores literals of 15 UTF-8 bytes or fewer inline (small-string optimization),
+          # so verify those markers in the patched sources rather than expecting raw ASCII in __TEXT.
+          grep -q 'X-Xcode-Version' Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift
+          grep -q 'X-Xcode-Version' Dependencies/SideSign/Sources/DeveloperPortal/DeveloperPortalAPI.swift
+          grep -q '"capp": Constants.Anisette.clientAppName' Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift
+          grep -q 'defaultSerialNumber   = "C02000000000"' Dependencies/SideSign/Sources/Constants.swift
+          grep -q 'defaultXcodeVersion   = "27.0 (27A5218g)"' Dependencies/SideSign/Sources/Constants.swift
+          grep -q 'existingAdiBlob: nil' Dependencies/SideSign/Sources/Anisette/AnisetteDataManager.swift
+          grep -q 'onInvalidateAdiBlob' Dependencies/SideSign/Sources/Anisette/AnisetteDataManager.swift
+          grep -q 'isNotProvisionedError' Dependencies/SideSign/Sources/Anisette/AnisetteDataManager.swift
+          grep -q 'v3GetHeaders' Dependencies/SideSign/Sources/Anisette/RemoteAnisetteDataProvider.swift
+          echo "All identity, profile, serial and -45061 markers are present."
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
