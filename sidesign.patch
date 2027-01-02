@@ -1,0 +1,644 @@
+diff --git a/Package.resolved b/Package.resolved
+index 7ac6967..8b286b8 100644
+--- a/Package.resolved
++++ b/Package.resolved
+@@ -1,15 +1,6 @@
+ {
+   "originHash" : "39a2c6b3c259abd83e4c3be28cc2ffe6cd1d43fb0fab9246df174eef62cbd64e",
+   "pins" : [
+-    {
+-      "identity" : "anisettekit",
+-      "kind" : "remoteSourceControl",
+-      "location" : "https://github.com/mahee96/AnisetteKit.git",
+-      "state" : {
+-        "branch" : "main",
+-        "revision" : "db8b41022697b6c19be8a5f01a1ce834145a2a26"
+-      }
+-    },
+     {
+       "identity" : "codesignkit",
+       "kind" : "remoteSourceControl",
+diff --git a/Package.swift b/Package.swift
+index 89695b6..f491ce6 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -35,7 +35,7 @@ let package = Package(
+         .package(url: "https://github.com/mahee96/CodeSignKit.git",   branch: "main"),
+         .package(url: "https://github.com/mahee96/GSACryptoKit.git",  branch: "main"),
+         .package(url: "https://github.com/SideStore/libdeflate",      branch: "master"),
+-        .package(url: "https://github.com/mahee96/AnisetteKit.git",   branch: "main"),
++        .package(name: "AnisetteKit", path: "../AnisetteKit"),
+ 
+ //        .package(name: "CodeSignKit",  path: "../../local/CodeSignKit"),
+ //        .package(name: "GSACryptoKit", path: "../../local/GSACryptoKit"),
+diff --git a/Sources/Anisette/AnisetteDataManager.swift b/Sources/Anisette/AnisetteDataManager.swift
+index 8c64485..75f930f 100644
+--- a/Sources/Anisette/AnisetteDataManager.swift
++++ b/Sources/Anisette/AnisetteDataManager.swift
+@@ -388,8 +388,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
+             localUserID: dictionary[Constants.Anisette.Headers.localUserID]!,
+             routingInfo: dictionary[Constants.Anisette.Headers.routingInfo]!,
+             deviceID: dictionary[Constants.Anisette.Headers.deviceID]!,
+-            serialNumber: dictionary[Constants.Anisette.Headers.serialNumber]!,
+-            clientInfo: dictionary[Constants.Anisette.Headers.clientInfo]!,
++            serialNumber: Constants.Anisette.resolvedSerialNumber(dictionary[Constants.Anisette.Headers.serialNumber]!),
++            clientInfo: Constants.Anisette.normalizeClientInfo(dictionary[Constants.Anisette.Headers.clientInfo]!),
+             userAgent: dictionary[Constants.Anisette.Headers.userAgent]!,
+             clientTime: dictionary[Constants.Anisette.Headers.clientTime]!,
+             locale: dictionary[Constants.Anisette.Headers.locale]!,
+@@ -416,7 +416,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
+         identifier: UUID,
+         existingAdiBlob: Data? = nil,
+         headers: AnisetteRequestHeaders? = nil,
+-        onError: (@Sendable (Error) async throws -> Bool)? = nil
++        onError: (@Sendable (Error) async throws -> Bool)? = nil,
++        onInvalidateAdiBlob: (@Sendable () async -> Void)? = nil
+     ) async throws -> (data: AnisetteData, newAdiBlob: Data?) {
+         guard let resolvedMode = mode ?? self.activeMode else {
+             throw AnisetteError.modeNotConfigured
+@@ -433,41 +434,143 @@ public final class AnisetteDataManager: @unchecked Sendable {
+             }
+         }
+ 
+-        let clientInfo = headers?.clientInfo ?? Constants.Anisette.defaultClientInfo
++        let normalizedClientInfo = Constants.Anisette.normalizeClientInfo(
++            headers?.clientInfo ?? Constants.Anisette.defaultClientInfo
++        )
++        let clientInfo = normalizedClientInfo.isEmpty ? Constants.Anisette.defaultClientInfo : normalizedClientInfo
+         let client = try await getClient(for: resolvedMode, clientInfo: clientInfo)
+ 
++        var updatedHeaders = headers ?? AnisetteRequestHeaders()
++        let normalizedHeaderClientInfo = Constants.Anisette.normalizeClientInfo(
++            updatedHeaders.clientInfo ?? Constants.Anisette.defaultClientInfo
++        )
++        updatedHeaders.clientInfo = normalizedHeaderClientInfo.isEmpty
++            ? Constants.Anisette.defaultClientInfo
++            : normalizedHeaderClientInfo
++        updatedHeaders.userAgent = Constants.Anisette.resolvedUserAgent(updatedHeaders.userAgent)
++        updatedHeaders.serialNumber = Constants.Anisette.resolvedSerialNumber(updatedHeaders.serialNumber)
++
++        let configuredXcodeVersion = updatedHeaders.rawHeaders.first(where: {
++            $0.key.caseInsensitiveCompare("X-Xcode-Version") == .orderedSame
++        })?.value
++        Constants.Anisette.applyStandardIdentityHeaders(to: &updatedHeaders, xcodeVersion: configuredXcodeVersion)
++
+         do {
+-            let (rawHeaders, newBlob) = try await client.getAnisetteData(
++            return try await fetchAndValidateAnisetteData(
++                client: client,
+                 identifier: identifier,
+-                storage: .memory(existingBlob: existingAdiBlob),
+-                headers: headers
++                existingAdiBlob: existingAdiBlob,
++                headers: updatedHeaders,
++                resolvedMode: resolvedMode
+             )
++        } catch {
++            guard Self.isNotProvisionedError(error),
++                  let staleBlob = existingAdiBlob,
++                  !staleBlob.isEmpty else {
++                let shouldContinue = try await handleFetchFailure(error, mode: resolvedMode, onError: onError)
++                guard shouldContinue else { throw error }
++                throw error
++            }
+ 
+-            let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
++            debugLog("[AnisetteDataManager] Detected -45061/not-provisioned with an existing adi.pb. Discarding the stale blob and reprovisioning once...")
++            if let onInvalidateAdiBlob {
++                await onInvalidateAdiBlob()
++            }
++            invalidateProvisioningFiles(for: identifier)
++            remoteCache = nil
+ 
+-            if case .remote(let serverURL) = resolvedMode {
+-                remoteCache = RemoteAnisetteCacheEntry(
+-                    serverURL: serverURL,
++            do {
++                let result = try await fetchAndValidateAnisetteData(
++                    client: client,
+                     identifier: identifier,
+-                    data: anisetteData,
+-                    newAdiBlob: newBlob,
+-                    timestamp: Date()
++                    existingAdiBlob: nil,
++                    headers: updatedHeaders,
++                    resolvedMode: resolvedMode
+                 )
++                debugLog("[AnisetteDataManager] Reprovisioning after -45061 succeeded and returned a fresh adi.pb.")
++                return result
++            } catch {
++                debugLog("[AnisetteDataManager] Reprovisioning after -45061 failed: \(error.localizedDescription)")
++                let shouldContinue = try await handleFetchFailure(error, mode: resolvedMode, onError: onError)
++                guard shouldContinue else { throw error }
++                throw error
+             }
++        }
++    }
+ 
+-            return (anisetteData, newBlob)
+-        } catch {
+-            if case .remote(let serverURL) = resolvedMode, remoteCache?.serverURL == serverURL {
+-                remoteCache = nil
++    private func fetchAndValidateAnisetteData(
++        client: AnisetteClient,
++        identifier: UUID,
++        existingAdiBlob: Data?,
++        headers: AnisetteRequestHeaders,
++        resolvedMode: AnisetteMode
++    ) async throws -> (data: AnisetteData, newAdiBlob: Data?) {
++        let (rawHeaders, newBlob) = try await client.getAnisetteData(
++            identifier: identifier,
++            storage: .memory(existingBlob: existingAdiBlob),
++            headers: headers
++        )
++
++        let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
++
++        if case .remote(let serverURL) = resolvedMode {
++            remoteCache = RemoteAnisetteCacheEntry(
++                serverURL: serverURL,
++                identifier: identifier,
++                data: anisetteData,
++                newAdiBlob: newBlob,
++                timestamp: Date()
++            )
++        }
++
++        return (anisetteData, newBlob)
++    }
++
++    private func handleFetchFailure(
++        _ error: Error,
++        mode: AnisetteMode,
++        onError: (@Sendable (Error) async throws -> Bool)?
++    ) async throws -> Bool {
++        if case .remote(let serverURL) = mode, remoteCache?.serverURL == serverURL {
++            remoteCache = nil
++        }
++        guard let onError else {
++            return false
++        }
++        return try await onError(error)
++    }
++
++    private func invalidateProvisioningFiles(for identifier: UUID) {
++        let uuidProvDir = provisioningDir.appendingPathComponent(identifier.uuidString.lowercased())
++        try? FileManager.default.removeItem(at: uuidProvDir)
++    }
++
++    private static func isNotProvisionedError(_ error: Error) -> Bool {
++        var fragments = [error.localizedDescription, String(describing: error)]
++
++        if let anisetteError = error as? AnisetteKit.AnisetteError {
++            switch anisetteError {
++            case .adiError(let code, let description):
++                fragments.append("\(code) \(description)")
++            case .httpError(let statusCode, let message):
++                fragments.append("\(statusCode) \(message)")
++            case .invalidResponse(let reason):
++                fragments.append(reason)
++            default:
++                break
+             }
+-            if let errorHandler = onError {
+-                let shouldContinue = try await errorHandler(error)
+-                guard shouldContinue else {
+-                    throw error
+-                }
++        }
++
++        if let sideSignError = error as? AnisetteError {
++            if case .badServerResponse(_, let payload) = sideSignError {
++                fragments.append(payload)
+             }
+-            throw error
+         }
++
++        let text = fragments.joined(separator: " ")
++        return text.contains("-45061")
++            || text.localizedCaseInsensitiveContains("not provisioned")
++            || text.localizedCaseInsensitiveContains("reprovision")
+     }
+ 
+     private func getClient(for mode: AnisetteMode, clientInfo: String) async throws -> AnisetteClient {
+@@ -512,7 +615,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
+         existingAdiBlob: Data? = nil,
+         headers: AnisetteRequestHeaders? = nil,
+         onError: (@Sendable (Error) async throws -> Bool)? = nil,
+-        onSuccess: (@Sendable (URL) -> Void)? = nil
++        onSuccess: (@Sendable (URL) -> Void)? = nil,
++        onInvalidateAdiBlob: (@Sendable () async -> Void)? = nil
+     ) async throws -> (data: AnisetteData, newAdiBlob: Data?) {
+         guard !servers.isEmpty else {
+             debugLog("[Anisette Failover] Failed: No servers configured.")
+@@ -534,7 +638,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
+                     identifier: identifier,
+                     existingAdiBlob: existingAdiBlob,
+                     headers: headers,
+-                    onError: onError
++                    onError: onError,
++                    onInvalidateAdiBlob: onInvalidateAdiBlob
+                 )
+                 debugLog("[Anisette Failover] Successfully acquired Anisette data from \(serverURL.absoluteString)")
+                 onSuccess?(serverURL)
+diff --git a/Sources/Anisette/RemoteAnisetteDataProvider.swift b/Sources/Anisette/RemoteAnisetteDataProvider.swift
+index 26c596a..168aed8 100644
+--- a/Sources/Anisette/RemoteAnisetteDataProvider.swift
++++ b/Sources/Anisette/RemoteAnisetteDataProvider.swift
+@@ -59,39 +59,29 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
+         let cleanIdentifier = identifier.map { String(format: "%02x", $0) }.joined()
+         let baseURL = serverURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+ 
+-        // 1. If adiPb is present, attempt v3 /v3/get_headers
+-        if !adiPb.isEmpty {
+-            if let v3HeadersURL = URL(string: "\(baseURL)/\(Constants.URLs.v3GetHeaders)") {
+-                var postReq = URLRequest(url: v3HeadersURL)
+-                postReq.timeoutInterval = Constants.Anisette.remoteRequestTimeout
+-                postReq.httpMethod = "POST"
+-                postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+-                postReq.cachePolicy = .reloadIgnoringLocalCacheData
+-
+-                let payload: [String: String] = [
+-                    "identifier": cleanIdentifier,
+-                    "adi_pb": Data(adiPb).base64EncodedString()
+-                ]
+-                postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
+-
+-                if let (data, response) = try? await URLSession.shared.data(for: postReq),
+-                   let httpResp = response as? HTTPURLResponse, httpResp.isSuccess,
+-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+-                    if let result = json["result"], result == "GetHeadersError" {
+-                        let msg = json["message"] ?? "GetHeadersError"
+-                        throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
+-                    }
+-                    return try AnisetteDataResponse(from: json)
+-                }
+-            }
++        guard !adiPb.isEmpty else {
++            throw AnisetteError.badServerResponse(statusCode: -1, payload: "Missing adi.pb for V3 get_headers")
+         }
+ 
+-        // 2. Fallback to legacy v1 root GET
+-        var request = URLRequest(url: serverURL)
+-        request.cachePolicy = .reloadIgnoringLocalCacheData
+-        request.timeoutInterval = Constants.Anisette.remoteRequestTimeout
++        guard let v3HeadersURL = URL(string: "\(baseURL)/\(Constants.URLs.v3GetHeaders)") else {
++            throw AnisetteError.invalidURL
++        }
+ 
+-        let (data, response) = try await URLSession.shared.data(for: request)
++        var postReq = URLRequest(url: v3HeadersURL)
++        postReq.timeoutInterval = Constants.Anisette.remoteRequestTimeout
++        postReq.httpMethod = "POST"
++        postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        postReq.cachePolicy = .reloadIgnoringLocalCacheData
++
++        let payload: [String: String] = [
++            "identifier": cleanIdentifier,
++            "adi_pb": Data(adiPb).base64EncodedString()
++        ]
++        postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
++
++        // Never fall back to the legacy V1 endpoint here. V1 answers with the server's shared identity,
++        // which turns a recoverable V3 provisioning error into an environment mismatch on Apple's side.
++        let (data, response) = try await URLSession.shared.data(for: postReq)
+         guard let httpResp = response as? HTTPURLResponse, httpResp.isSuccess else {
+             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+             let payload = String(data: data, encoding: .utf8) ?? ""
+@@ -102,6 +92,15 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
+             throw AnisetteError.invalidAnisetteData
+         }
+ 
++        if let result = json["result"], result == "GetHeadersError" {
++            let msg = json["message"] ?? "GetHeadersError"
++            throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
++        }
++        if let error = json["error"] {
++            let msg = json["message"] ?? error
++            throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
++        }
++
+         return try AnisetteDataResponse(from: json)
+     }
+ 
+diff --git a/Sources/Constants.swift b/Sources/Constants.swift
+index 53d3070..188b40d 100644
+--- a/Sources/Constants.swift
++++ b/Sources/Constants.swift
+@@ -126,8 +126,67 @@ public enum Constants {
+     }
+ 
+     public enum Anisette {
+-        public static let defaultClientInfo     = AnisetteConstants.defaultClientInfo
+-        public static let defaultUserAgent      = AnisetteConstants.defaultUserAgent
++        public static let defaultClientInfo     = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
++        public static let defaultUserAgent      = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
++        public static let clientAppName         = "Xcode"
++        public static let clientBundleID        = "com.apple.dt.Xcode"
++        public static let clientAppInfo         = "com.apple.gs.xcode.auth"
++        public static let defaultXcodeVersion   = "27.0 (27A5218g)"
++        public static let defaultSerialNumber   = "C02000000000"
++
++        public static func normalizeClientInfo(_ value: String) -> String {
++            value.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
++        }
++
++        public static func resolvedSerialNumber(_ value: String?) -> String {
++            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++            if trimmed.isEmpty || trimmed == "0" {
++                return defaultSerialNumber
++            }
++            return trimmed
++        }
++
++        public static func resolvedXcodeVersion(_ value: String?) -> String {
++            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++            return trimmed.isEmpty ? defaultXcodeVersion : trimmed
++        }
++
++        public static func resolvedUserAgent(_ value: String?) -> String {
++            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++            return trimmed.isEmpty ? defaultUserAgent : trimmed
++        }
++
++        public static func applyStandardIdentityHeaders(
++            to headers: inout AnisetteRequestHeaders,
++            xcodeVersion: String? = nil
++        ) {
++            setRawHeader(clientAppName, for: "X-Apple-Client-App-Name", in: &headers)
++            setRawHeader(clientBundleID, for: "X-Apple-I-Client-Bundle-Id", in: &headers)
++            setRawHeader(clientAppInfo, for: "X-Apple-App-Info", in: &headers)
++            setRawHeader(resolvedXcodeVersion(xcodeVersion), for: "X-Xcode-Version", in: &headers)
++            removeRawHeader(named: "X-Apple-I-SRL-NO", from: &headers)
++        }
++
++        private static func setRawHeader(
++            _ value: String,
++            for name: String,
++            in headers: inout AnisetteRequestHeaders
++        ) {
++            removeRawHeader(named: name, from: &headers)
++            headers.rawHeaders[name] = value
++        }
++
++        private static func removeRawHeader(
++            named name: String,
++            from headers: inout AnisetteRequestHeaders
++        ) {
++            let matchingKeys = headers.rawHeaders.keys.filter {
++                $0.caseInsensitiveCompare(name) == .orderedSame
++            }
++            for key in matchingKeys {
++                headers.rawHeaders.removeValue(forKey: key)
++            }
++        }
+ 
+         public enum URLs {
+             public static let grandSlamLookup   = AnisetteConstants.URLs.grandSlamLookup
+diff --git a/Sources/DeveloperPortal/AuthDevices.swift b/Sources/DeveloperPortal/AuthDevices.swift
+index ee092ad..fa12fd3 100644
+--- a/Sources/DeveloperPortal/AuthDevices.swift
++++ b/Sources/DeveloperPortal/AuthDevices.swift
+@@ -25,6 +25,12 @@ public extension DeveloperPortal {
+         request.setValue(session.anisetteData.machineID, forHTTPHeaderField: "X-Apple-I-MD-M")
+         request.setValue(String(session.anisetteData.routingInfo), forHTTPHeaderField: "X-Apple-I-MD-RINFO")
+         request.setValue(session.anisetteData.localUserID, forHTTPHeaderField: "X-Apple-I-MD-LU")
++        request.setValue(Constants.Anisette.clientAppName, forHTTPHeaderField: "X-Apple-Client-App-Name")
++        request.setValue(Constants.Anisette.clientBundleID, forHTTPHeaderField: "X-Apple-I-Client-Bundle-Id")
++        request.setValue(Constants.GrandSlam.authApp, forHTTPHeaderField: "X-Apple-App-Info")
++        request.setValue(Constants.Anisette.resolvedXcodeVersion(session.xcodeVersion), forHTTPHeaderField: "X-Xcode-Version")
++        request.setValue(Constants.Anisette.resolvedSerialNumber(session.anisetteData.serialNumber), forHTTPHeaderField: "X-Apple-I-SRL-NO")
++        request.setValue(Constants.Anisette.normalizeClientInfo(session.anisetteData.clientInfo), forHTTPHeaderField: "X-MMe-Client-Info")
+ 
+         let clientInfoDict: [String: String] = [
+             "deviceUdid": session.anisetteData.machineID,
+@@ -75,7 +81,7 @@ public extension DeveloperPortal {
+             "o": "listDevices",
+             "u": session.dsid
+         ]
+-        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData)
++        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData, xcodeVersion: session.xcodeVersion)
+         if let devicesList = responseDict["devices"] as? [[String: Any]] {
+             return devicesList.compactMap { dict in
+                 guard let id = (dict["id"] as? String) ?? (dict["deviceId"] as? String) else { return nil }
+@@ -117,6 +123,12 @@ public extension DeveloperPortal {
+         request.setValue(session.anisetteData.machineID, forHTTPHeaderField: "X-Apple-I-MD-M")
+         request.setValue(String(session.anisetteData.routingInfo), forHTTPHeaderField: "X-Apple-I-MD-RINFO")
+         request.setValue(session.anisetteData.localUserID, forHTTPHeaderField: "X-Apple-I-MD-LU")
++        request.setValue(Constants.Anisette.clientAppName, forHTTPHeaderField: "X-Apple-Client-App-Name")
++        request.setValue(Constants.Anisette.clientBundleID, forHTTPHeaderField: "X-Apple-I-Client-Bundle-Id")
++        request.setValue(Constants.GrandSlam.authApp, forHTTPHeaderField: "X-Apple-App-Info")
++        request.setValue(Constants.Anisette.resolvedXcodeVersion(session.xcodeVersion), forHTTPHeaderField: "X-Xcode-Version")
++        request.setValue(Constants.Anisette.resolvedSerialNumber(session.anisetteData.serialNumber), forHTTPHeaderField: "X-Apple-I-SRL-NO")
++        request.setValue(Constants.Anisette.normalizeClientInfo(session.anisetteData.clientInfo), forHTTPHeaderField: "X-MMe-Client-Info")
+ 
+         if let allHeaders = request.allHTTPHeaderFields {
+             verboseLog("[SideSign] removeAuthDevice HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
+@@ -139,7 +151,7 @@ public extension DeveloperPortal {
+             "deviceId": id,
+             "u": session.dsid
+         ]
+-        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData)
++        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData, xcodeVersion: session.xcodeVersion)
+         let success = (responseDict["status"] as? Int == 0) || (responseDict["ec"] as? Int == 0) || responseDict["Status"] != nil
+         debugLog("[SideSign] removeAuthDevice GSA result: \(success)")
+         return success
+diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
+index 0b8e0f2..046f59a 100644
+--- a/Sources/DeveloperPortal/Authentication.swift
++++ b/Sources/DeveloperPortal/Authentication.swift
+@@ -33,6 +33,7 @@ public extension DeveloperPortal {
+             "pbe": false,
+             "prkgen": true,
+             "svct": customHeaders.grandSlam.service,
++            "capp": Constants.Anisette.clientAppName,
+             "loc": anisetteData.locale,
+             "X-Apple-Locale": anisetteData.locale,
+             "X-Apple-I-MD": anisetteData.oneTimePassword,
+@@ -40,7 +41,9 @@ public extension DeveloperPortal {
+             "X-Mme-Device-Id": anisetteData.deviceID,
+             "X-Apple-I-MD-LU": anisetteData.localUserID,
+             "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
+-            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
++            "X-Apple-I-SRL-NO": resolvedSerialNumber(from: anisetteData),
++            "X-Apple-Client-App-Name": Constants.Anisette.clientAppName,
++            "X-Apple-I-Client-Bundle-Id": Constants.Anisette.clientBundleID,
+             "X-Apple-I-Client-Time": anisetteData.clientTime,
+             "X-Apple-I-TimeZone": anisetteData.timeZone
+         ]
+@@ -64,7 +67,7 @@ public extension DeveloperPortal {
+         ]
+ 
+         debugLog("[SideSign] Sending authentication 'init' request...")
+-        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData)
++        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
+ 
+         guard let c = initResponse["c"] as? String,
+               let salt = initResponse["s"] as? Data,
+@@ -127,7 +130,7 @@ public extension DeveloperPortal {
+             "u": sanitizedAppleID
+         ]
+ 
+-        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData)
++        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
+         debugLog("[SideSign] SRP complete step finished.")
+ 
+         guard let encryptedData = completeResponseDictionary["spd"] as? Data else {
+@@ -287,7 +290,7 @@ public extension DeveloperPortal {
+             "u": dsid
+         ]
+ 
+-        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData)
++        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
+         let session = Session(
+             dsid: dsid,
+             authToken: fetchedToken.token,
+@@ -302,7 +305,19 @@ public extension DeveloperPortal {
+         return AuthSession(account: account, session: session)
+     }
+ 
+-    func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData) async throws -> [String: any Sendable] {
++    private func resolvedSerialNumber(from anisetteData: AnisetteData) -> String {
++        Constants.Anisette.resolvedSerialNumber(anisetteData.serialNumber)
++    }
++
++    private func resolvedClientInfo(from anisetteData: AnisetteData) -> String {
++        Constants.Anisette.normalizeClientInfo(anisetteData.clientInfo)
++    }
++
++    func sendAuthenticationRequest(
++        parameters requestParameters: [String: any Sendable],
++        anisetteData: AnisetteData,
++        xcodeVersion: String? = nil
++    ) async throws -> [String: any Sendable] {
+         let requestURL = Constants.URLs.grandSlamAuth
+         let h = customHeaders
+ 
+@@ -317,11 +332,20 @@ public extension DeveloperPortal {
+         request.httpMethod = "POST"
+         request.httpBody = plistData
+ 
++        let resolvedUserAgent = h.grandSlam.userAgent == Constants.GrandSlam.userAgent
++            ? Constants.Anisette.resolvedUserAgent(anisetteData.userAgent)
++            : h.grandSlam.userAgent
++
+         let headers: [String: String] = [
+             "Content-Type": "text/x-xml-plist",
+-            "X-MMe-Client-Info": anisetteData.clientInfo,
++            "X-MMe-Client-Info": resolvedClientInfo(from: anisetteData),
++            "X-Apple-Client-App-Name": Constants.Anisette.clientAppName,
++            "X-Apple-I-Client-Bundle-Id": Constants.Anisette.clientBundleID,
++            "X-Apple-App-Info": h.grandSlam.authApp,
++            "X-Xcode-Version": Constants.Anisette.resolvedXcodeVersion(xcodeVersion),
++            "X-Apple-I-SRL-NO": resolvedSerialNumber(from: anisetteData),
+             "Accept": "*/*",
+-            "User-Agent": h.grandSlam.userAgent,
++            "User-Agent": resolvedUserAgent,
+             "Connection": "close"
+         ]
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+@@ -341,6 +365,12 @@ public extension DeveloperPortal {
+         let httpResponse = response as? HTTPURLResponse
+         let statusCode = httpResponse?.statusCode ?? 0
+ 
++        if statusCode == HTTPStatusCodes.serviceUnavailable || statusCode == HTTPStatusCodes.tooManyRequests {
++            let rawStr = String(data: data, encoding: .utf8) ?? ""
++            debugLog("[SideSign] Auth endpoint refused the request (HTTP \(statusCode)): \(rawStr)")
++            throw ServerError.underlyingError(code: statusCode, message: HTTPStatusCodes.localizedDescription(for: statusCode))
++        }
++
+         guard !data.isEmpty else {
+             debugLog("[SideSign] Auth endpoint returned 0 bytes (HTTP \(statusCode))")
+             throw ServerError.badServerResponse(reason: "Auth endpoint returned empty response (0 bytes)", jsonPayload: "0 bytes")
+@@ -386,8 +416,8 @@ public extension DeveloperPortal {
+         let timeToLive: TimeInterval?
+     }
+ 
+-    private func fetchAuthToken(app: String, parameters: [String: any Sendable], sessionKey: Data, anisetteData: AnisetteData) async throws -> FetchedAuthToken {
+-        let responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData)
++    private func fetchAuthToken(app: String, parameters: [String: any Sendable], sessionKey: Data, anisetteData: AnisetteData, xcodeVersion: String? = nil) async throws -> FetchedAuthToken {
++        let responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
+ 
+         guard let encryptedToken = responseDictionary["et"] as? Data else {
+             let payload = prettyJSONString(from: responseDictionary)
+@@ -906,18 +936,20 @@ public extension DeveloperPortal {
+             "Content-Type": "application/x-plist",
+             "User-Agent": h.developerServices.userAgent,
+             "X-Apple-App-Info": h.grandSlam.authApp,
+-            "X-Xcode-Version": context.xcodeVersion,
++            "X-Xcode-Version": Constants.Anisette.resolvedXcodeVersion(context.xcodeVersion),
+             "X-Apple-Identity-Token": encodedIdentityToken,
+             "X-Apple-I-MD": a.oneTimePassword,
+             "X-Apple-I-MD-M": a.machineID,
+             "X-Mme-Device-Id": a.deviceID,
+-            "X-MMe-Client-Info": a.clientInfo,
++            "X-MMe-Client-Info": resolvedClientInfo(from: a),
+             "X-Apple-I-MD-LU": a.localUserID,
+             "X-Apple-I-MD-RINFO": a.routingInfo,
+-            "X-Apple-I-SRL-NO": a.serialNumber,
++            "X-Apple-I-SRL-NO": resolvedSerialNumber(from: a),
+             "X-Apple-I-Client-Time": a.clientTime,
+             "X-Apple-Locale": a.locale,
+             "X-Apple-I-TimeZone": a.timeZone,
++            "X-Apple-Client-App-Name": Constants.Anisette.clientAppName,
++            "X-Apple-I-Client-Bundle-Id": Constants.Anisette.clientBundleID,
+             "Connection": "close"
+         ]
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+diff --git a/Sources/DeveloperPortal/DeveloperPortalAPI.swift b/Sources/DeveloperPortal/DeveloperPortalAPI.swift
+index dfea7cc..52bad8d 100644
+--- a/Sources/DeveloperPortal/DeveloperPortalAPI.swift
++++ b/Sources/DeveloperPortal/DeveloperPortalAPI.swift
+@@ -319,7 +319,10 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+             "Accept": "text/x-xml-plist",
+             "Accept-Language": "en-us",
+             "X-Apple-App-Info": h.grandSlam.authApp,
+-            "X-Xcode-Version": apiSession.xcodeVersion,
++            "X-Apple-Client-App-Name": Constants.Anisette.clientAppName,
++            "X-Apple-I-Client-Bundle-Id": Constants.Anisette.clientBundleID,
++            "X-Xcode-Version": Constants.Anisette.resolvedXcodeVersion(apiSession.xcodeVersion),
++            "X-Apple-I-SRL-NO": Constants.Anisette.resolvedSerialNumber(a.serialNumber),
+             "X-Apple-I-Identity-Id": apiSession.dsid,
+             "X-Apple-GS-Token": apiSession.authToken,
+             "X-Apple-I-MD-M": a.machineID,
+@@ -327,7 +330,7 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+             "X-Apple-I-MD-LU": a.localUserID,
+             "X-Apple-I-MD-RINFO": a.routingInfo,
+             "X-Mme-Device-Id": a.deviceID,
+-            "X-MMe-Client-Info": a.clientInfo,
++            "X-MMe-Client-Info": Constants.Anisette.normalizeClientInfo(a.clientInfo),
+             "X-Apple-I-Client-Time": a.clientTime,
+             "X-Apple-Locale": a.locale,
+             "X-Apple-I-Locale": a.locale,
+@@ -420,25 +423,28 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+         request.setValue(methodOverride, forHTTPHeaderField: "X-HTTP-Method-Override")
+ 
+         let h = customHeaders
++        let a = apiSession.anisetteData
+         var headers: [String: String] = [
+             "Content-Type": "application/vnd.api+json",
+             "User-Agent": h.developerServices.userAgent,
+             "Accept": "application/vnd.api+json",
+             "Accept-Language": "en-us",
+             "X-Apple-App-Info": h.grandSlam.authApp,
+-            "X-Xcode-Version": apiSession.xcodeVersion,
++            "X-Apple-Client-App-Name": Constants.Anisette.clientAppName,
++            "X-Apple-I-Client-Bundle-Id": Constants.Anisette.clientBundleID,
++            "X-Xcode-Version": Constants.Anisette.resolvedXcodeVersion(apiSession.xcodeVersion),
++            "X-Apple-I-SRL-NO": Constants.Anisette.resolvedSerialNumber(a.serialNumber),
+             "X-Apple-I-Identity-Id": apiSession.dsid,
+             "X-Apple-GS-Token": apiSession.authToken
+         ]
+ 
+         if includeAnisette {
+-            let a = apiSession.anisetteData
+             headers["X-Apple-I-MD-M"] = a.machineID
+             headers["X-Apple-I-MD"] = a.oneTimePassword
+             headers["X-Apple-I-MD-LU"] = a.localUserID
+             headers["X-Apple-I-MD-RINFO"] = a.routingInfo
+             headers["X-Mme-Device-Id"] = a.deviceID
+-            headers["X-MMe-Client-Info"] = a.clientInfo
++            headers["X-MMe-Client-Info"] = Constants.Anisette.normalizeClientInfo(a.clientInfo)
+             headers["X-Apple-I-Client-Time"] = a.clientTime
+             headers["X-Apple-Locale"] = a.locale
+             headers["X-Apple-I-Locale"] = a.locale
