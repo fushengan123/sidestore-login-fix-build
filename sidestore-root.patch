@@ -1,0 +1,182 @@
+diff --git a/AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved b/AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+index b9cf395..cca9111 100644
+--- a/AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
++++ b/AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+@@ -1,15 +1,6 @@
+ {
+   "originHash" : "7f482fba8fa6b0b7ca118621a37366c67b88dd615017766ff3bbb30980f2eda6",
+   "pins" : [
+-    {
+-      "identity" : "anisettekit",
+-      "kind" : "remoteSourceControl",
+-      "location" : "https://github.com/mahee96/AnisetteKit.git",
+-      "state" : {
+-        "branch" : "main",
+-        "revision" : "db8b41022697b6c19be8a5f01a1ce834145a2a26"
+-      }
+-    },
+     {
+       "identity" : "codesignkit",
+       "kind" : "remoteSourceControl",
+diff --git a/Build.xcconfig b/Build.xcconfig
+index 3fd3b5c..56892bc 100644
+--- a/Build.xcconfig
++++ b/Build.xcconfig
+@@ -1,7 +1,7 @@
+ // Configuration settings file format documentation can be found at:
+ // https://help.apple.com/xcode/#/dev745c5c974
+ 
+-MARKETING_VERSION = 0.7.0
++MARKETING_VERSION = 0.7.0-20261227.2+6c257acf
+ CURRENT_PROJECT_VERSION = 0700
+ 
+ // Vars to be overwritten by `CodeSigning.xcconfig` if exists
+diff --git a/SideStore/AppConstants.swift b/SideStore/AppConstants.swift
+index de03a9c..ac09fbd 100644
+--- a/SideStore/AppConstants.swift
++++ b/SideStore/AppConstants.swift
+@@ -64,13 +64,14 @@ public enum AppConstants {
+     public enum Anisette {
+         public static let hiddenBaseDirectoryName     = ".anisette"
+         public static let appSupportSubdirectory      = "SideStore"
+-        public static let defaultDeviceSerialNumber   = "0"
++        public static let defaultDeviceSerialNumber   = Constants.Anisette.defaultSerialNumber
+         public static let defaultODAMetadataURL       = URL(string: "https://zzz.haus/oda.json")!
+         public static var defaultODAMetadataURLString: String { defaultODAMetadataURL.absoluteString }
+ 
+         // Proxied from upstream SideSign
+         public static let defaultClientInfo           = Constants.Anisette.defaultClientInfo
+         public static let defaultUserAgent            = Constants.Anisette.defaultUserAgent
++        public static let defaultXcodeVersion         = Constants.Anisette.defaultXcodeVersion
+ 
+         public enum URLs {
+             public static let grandSlamLookup = Constants.Anisette.URLs.grandSlamLookup
+diff --git a/SideStore/Core/Anisette/AnisetteConfigManager.swift b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+index 161f608..2003d34 100644
+--- a/SideStore/Core/Anisette/AnisetteConfigManager.swift
++++ b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+@@ -130,14 +130,18 @@ public actor AnisetteConfigManager {
+             return config
+         }()
+ 
+-        let resolvedClientInfo   = (udClientInfo?.isEmpty == false ? udClientInfo : fileConfig?.clientInfo) ?? AppConstants.Anisette.defaultClientInfo
+-        let resolvedUserAgent    = (udUserAgent?.isEmpty == false ? udUserAgent : fileConfig?.userAgent) ?? AppConstants.Anisette.defaultUserAgent
++        let rawClientInfo = (udClientInfo?.isEmpty == false ? udClientInfo : fileConfig?.clientInfo) ?? AppConstants.Anisette.defaultClientInfo
++        let resolvedClientInfo = Constants.Anisette.normalizeClientInfo(rawClientInfo)
++        let rawUserAgent = (udUserAgent?.isEmpty == false ? udUserAgent : fileConfig?.userAgent) ?? AppConstants.Anisette.defaultUserAgent
++        let resolvedUserAgent = Constants.Anisette.resolvedUserAgent(rawUserAgent)
+         let resolvedDeviceID     = (udDeviceID?.isEmpty == false ? udDeviceID : fileConfig?.customDeviceID)
+         let resolvedLocalUserID  = (udLocalUserID?.isEmpty == false ? udLocalUserID : fileConfig?.customLocalUserID)
+         let resolvedLocale       = (udLocale?.isEmpty == false ? udLocale : fileConfig?.customLocale)
+         let resolvedTimeZone     = (udTimeZone?.isEmpty == false ? udTimeZone : fileConfig?.customTimeZone)
+-        let resolvedXcode        = (udXcodeVersion?.isEmpty == false ? udXcodeVersion : fileConfig?.customXcodeVersion)
+-        let resolvedSerialNumber = (udSerialNumber?.isEmpty == false ? udSerialNumber : fileConfig?.customSerialNumber)
++        let rawXcodeVersion      = (udXcodeVersion?.isEmpty == false ? udXcodeVersion : fileConfig?.customXcodeVersion)
++        let resolvedXcode        = Constants.Anisette.resolvedXcodeVersion(rawXcodeVersion)
++        let rawSerialNumber      = (udSerialNumber?.isEmpty == false ? udSerialNumber : fileConfig?.customSerialNumber)
++        let resolvedSerialNumber = Constants.Anisette.resolvedSerialNumber(rawSerialNumber)
+         let resolvedRoutingInfo  = (udRoutingInfo?.isEmpty == false ? udRoutingInfo : fileConfig?.customRoutingInfo)
+ 
+         return AnisetteConfig(
+@@ -155,38 +159,48 @@ public actor AnisetteConfigManager {
+ 
+     public func makeRequestHeaders() -> AnisetteRequestHeaders {
+         let config = loadConfig()
+-        return AnisetteRequestHeaders().with {
+-            $0.clientInfo = config.clientInfo.isEmpty ? AppConstants.Anisette.defaultClientInfo : config.clientInfo
+-            $0.userAgent  = config.userAgent.isEmpty ? AppConstants.Anisette.defaultUserAgent : config.userAgent
+-            if let customLU = config.customLocalUserID, !customLU.isEmpty { $0.localUserID = customLU }
+-            if let customDev = config.customDeviceID, !customDev.isEmpty { $0.deviceID = customDev }
+-            if let loc = config.customLocale, !loc.isEmpty { $0.locale = loc }
+-            if let tz = config.customTimeZone, !tz.isEmpty { $0.timeZone = tz }
+-            if let serial = config.customSerialNumber, !serial.isEmpty { $0.serialNumber = serial }
+-            if let routing = config.customRoutingInfo, !routing.isEmpty { $0.routingInfo = routing }
+-        }
++        var headers = AnisetteRequestHeaders()
++        headers.clientInfo = Constants.Anisette.normalizeClientInfo(
++            config.clientInfo.isEmpty ? AppConstants.Anisette.defaultClientInfo : config.clientInfo
++        )
++        headers.userAgent = Constants.Anisette.resolvedUserAgent(config.userAgent)
++        headers.serialNumber = Constants.Anisette.resolvedSerialNumber(config.customSerialNumber)
++        if let customLU = config.customLocalUserID, !customLU.isEmpty { headers.localUserID = customLU }
++        if let customDev = config.customDeviceID, !customDev.isEmpty { headers.deviceID = customDev }
++        if let loc = config.customLocale, !loc.isEmpty { headers.locale = loc }
++        if let tz = config.customTimeZone, !tz.isEmpty { headers.timeZone = tz }
++        if let routing = config.customRoutingInfo, !routing.isEmpty { headers.routingInfo = routing }
++        Constants.Anisette.applyStandardIdentityHeaders(to: &headers, xcodeVersion: config.customXcodeVersion)
++        return headers
+     }
+ 
+     public func resolvedXcodeVersion() async -> String {
+-        return loadConfig().customXcodeVersion ?? "26.0 (26A242)"
++        return Constants.Anisette.resolvedXcodeVersion(loadConfig().customXcodeVersion)
+     }
+     
+     public func saveConfig(_ config: AnisetteConfig) {
++        var normalized = config
++        normalized.clientInfo = Constants.Anisette.normalizeClientInfo(config.clientInfo)
++        normalized.userAgent = Constants.Anisette.resolvedUserAgent(config.userAgent)
++        normalized.customSerialNumber = Constants.Anisette.resolvedSerialNumber(config.customSerialNumber)
++        if let xcode = config.customXcodeVersion, !xcode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++            normalized.customXcodeVersion = Constants.Anisette.resolvedXcodeVersion(xcode)
++        }
+         let encoder = Foundation.JSONEncoder()
+         encoder.outputFormatting = .prettyPrinted
+-        if let data = try? encoder.encode(config) {
++        if let data = try? encoder.encode(normalized) {
+             try? data.write(to: configFileURL, options: .atomic)
+         }
+         let ud = UserDefaults.standard
+-        ud.customAnisetteClientInfo   = config.clientInfo
+-        ud.customAnisetteUserAgent    = config.userAgent
+-        ud.customAnisetteDeviceID     = config.customDeviceID
+-        ud.customAnisetteLocalUserID  = config.customLocalUserID
+-        ud.customAnisetteLocale       = config.customLocale
+-        ud.customAnisetteTimeZone     = config.customTimeZone
+-        ud.customAnisetteXcodeVersion = config.customXcodeVersion
+-        ud.customAnisetteSerialNumber = config.customSerialNumber
+-        ud.customAnisetteRoutingInfo  = config.customRoutingInfo
++        ud.customAnisetteClientInfo   = normalized.clientInfo
++        ud.customAnisetteUserAgent    = normalized.userAgent
++        ud.customAnisetteDeviceID     = normalized.customDeviceID
++        ud.customAnisetteLocalUserID  = normalized.customLocalUserID
++        ud.customAnisetteLocale       = normalized.customLocale
++        ud.customAnisetteTimeZone     = normalized.customTimeZone
++        ud.customAnisetteXcodeVersion = normalized.customXcodeVersion
++        ud.customAnisetteSerialNumber = normalized.customSerialNumber
++        ud.customAnisetteRoutingInfo  = normalized.customRoutingInfo
+     }
+     
+     public func importFromFile(url: URL) throws -> AnisetteConfig {
+diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
+index bd62860..e4601a0 100644
+--- a/SideStore/Core/Anisette/AnisetteProvider.swift
++++ b/SideStore/Core/Anisette/AnisetteProvider.swift
+@@ -60,6 +60,10 @@ enum AnisetteProvider {
+             onSuccess: { successfulServer in
+                 UserDefaults.standard.menuAnisetteURL = successfulServer.absoluteString
+                 debugLog("[AnisetteProvider] Successfully fetched Anisette data from \(successfulServer.absoluteString)")
++            },
++            onInvalidateAdiBlob: {
++                AnisetteConfigManager.shared.anisetteAdiBlob = nil
++                debugLog("[AnisetteProvider] Invalidated stale adi.pb after -45061; next attempt will reprovision.")
+             }
+         )
+ 
+diff --git a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+index 03cc650..6b49254 100644
+--- a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
++++ b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+@@ -70,7 +70,11 @@ public actor OnDeviceAnisetteManager {
+             mode: mode,
+             identifier: identifierUUID,
+             existingAdiBlob: existingAdiPbData,
+-            headers: headers
++            headers: headers,
++            onInvalidateAdiBlob: {
++                AnisetteConfigManager.shared.anisetteAdiBlob = nil
++                debugLog("[OnDeviceAnisetteManager] Invalidated stale adi.pb after -45061; reprovisioning now.")
++            }
+         )
+ 
+         if let freshBlob = newAdiPb {
