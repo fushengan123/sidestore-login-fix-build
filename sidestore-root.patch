@@ -19,18 +19,26 @@ index b9cf395..cca9111 100644
        "identity" : "codesignkit",
        "kind" : "remoteSourceControl",
 diff --git a/Build.xcconfig b/Build.xcconfig
-index 3fd3b5c..56892bc 100644
+index 3fd3b5c..7b32a5f 100644
 --- a/Build.xcconfig
 +++ b/Build.xcconfig
-@@ -1,7 +1,7 @@
+@@ -1,8 +1,8 @@
  // Configuration settings file format documentation can be found at:
  // https://help.apple.com/xcode/#/dev745c5c974
  
 -MARKETING_VERSION = 0.7.0
-+MARKETING_VERSION = 0.7.0-20261227.2+6c257acf
- CURRENT_PROJECT_VERSION = 0700
+-CURRENT_PROJECT_VERSION = 0700
++MARKETING_VERSION = 0.7.0-20270102.1+6c257acf
++CURRENT_PROJECT_VERSION = 0701
  
  // Vars to be overwritten by `CodeSigning.xcconfig` if exists
+ DEVELOPMENT_TEAM = S32Z3HMYVQ
+diff --git a/Dependencies/SideSign b/Dependencies/SideSign
+--- a/Dependencies/SideSign
++++ b/Dependencies/SideSign
+@@ -1 +1 @@
+-Subproject commit 752d1ef602aa792a432ffa1e71646dc1ecf7363c
++Subproject commit 752d1ef602aa792a432ffa1e71646dc1ecf7363c-dirty
 diff --git a/SideStore/AppConstants.swift b/SideStore/AppConstants.swift
 index de03a9c..ac09fbd 100644
 --- a/SideStore/AppConstants.swift
@@ -52,10 +60,68 @@ index de03a9c..ac09fbd 100644
          public enum URLs {
              public static let grandSlamLookup = Constants.Anisette.URLs.grandSlamLookup
 diff --git a/SideStore/Core/Anisette/AnisetteConfigManager.swift b/SideStore/Core/Anisette/AnisetteConfigManager.swift
-index 161f608..2003d34 100644
+index 161f608..087b558 100644
 --- a/SideStore/Core/Anisette/AnisetteConfigManager.swift
 +++ b/SideStore/Core/Anisette/AnisetteConfigManager.swift
-@@ -130,14 +130,18 @@ public actor AnisetteConfigManager {
+@@ -80,6 +80,57 @@ public actor AnisetteConfigManager {
+         let libraryDirectory = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
+         return libraryDirectory.appendingPathComponent("anisette-server-headers.json")
+     }
++
++    // MARK: - Serial number migration
++    //
++    // Apple started refusing the old shared serial number C02000000000 on
++    // 2027-01-01, which surfaces as GrandSlam error -20970. Generate a stable
++    // per-device C020 + 8 character serial and discard any ADI blob that was
++    // provisioned with the retired serial.
++
++    private static let serialAlphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
++
++    private static func generateDeviceSerialNumber() -> String {
++        var serial = "C020"
++        for _ in 0..<8 {
++            serial.append(serialAlphabet[Int.random(in: 0..<serialAlphabet.count)])
++        }
++        return serial
++    }
++
++    private nonisolated func storedSerialNumber() -> String? {
++        let defaultsSerial = UserDefaults.standard.customAnisetteSerialNumber?
++            .trimmingCharacters(in: .whitespacesAndNewlines)
++        if let defaultsSerial, !defaultsSerial.isEmpty {
++            return defaultsSerial
++        }
++        guard let data = try? Data(contentsOf: configFileURL),
++              let config = try? Foundation.JSONDecoder().decode(AnisetteConfig.self, from: data) else {
++            return nil
++        }
++        return config.customSerialNumber?.trimmingCharacters(in: .whitespacesAndNewlines)
++    }
++
++    private nonisolated func clearProvisioningStateForSerialChange() {
++        Keychain.shared.adiPb = nil
++
++        let fileManager = FileManager.default
++        var provisioningDirectories: [URL] = [AnisetteDataManager.shared.provisioningDir]
++        if let onDeviceProvisioningDirectory = OnDeviceAnisetteManager.shared.provisioningDirectory {
++            provisioningDirectories.append(onDeviceProvisioningDirectory)
++        }
++        if let sharedDirectory = fileManager.altstoreSharedDirectory {
++            provisioningDirectories.append(
++                sharedDirectory
++                    .appendingPathComponent(AppConstants.Anisette.hiddenBaseDirectoryName, isDirectory: true)
++                    .appendingPathComponent(Constants.Anisette.provisioningSubdirectory, isDirectory: true)
++            )
++        }
++        for directory in provisioningDirectories {
++            try? fileManager.removeItem(at: directory)
++        }
++        AnisetteDataManager.shared.clearCache()
++    }
+     
+     public func saveServerHeaders(_ headers: [String: String]) {
+         var existing = loadServerHeaders()
+@@ -130,17 +181,28 @@ public actor AnisetteConfigManager {
              return config
          }()
  
@@ -74,11 +140,34 @@ index 161f608..2003d34 100644
 +        let rawXcodeVersion      = (udXcodeVersion?.isEmpty == false ? udXcodeVersion : fileConfig?.customXcodeVersion)
 +        let resolvedXcode        = Constants.Anisette.resolvedXcodeVersion(rawXcodeVersion)
 +        let rawSerialNumber      = (udSerialNumber?.isEmpty == false ? udSerialNumber : fileConfig?.customSerialNumber)
-+        let resolvedSerialNumber = Constants.Anisette.resolvedSerialNumber(rawSerialNumber)
++        var resolvedSerialNumber: String
++        var regeneratedSerialNumber = false
++        if Constants.Anisette.isValidSerialNumber(rawSerialNumber) {
++            resolvedSerialNumber = Constants.Anisette.resolvedSerialNumber(rawSerialNumber)
++        } else {
++            resolvedSerialNumber = Self.generateDeviceSerialNumber()
++            regeneratedSerialNumber = true
++        }
          let resolvedRoutingInfo  = (udRoutingInfo?.isEmpty == false ? udRoutingInfo : fileConfig?.customRoutingInfo)
  
-         return AnisetteConfig(
-@@ -155,38 +159,48 @@ public actor AnisetteConfigManager {
+-        return AnisetteConfig(
++        let config = AnisetteConfig(
+             clientInfo: resolvedClientInfo,
+             userAgent: resolvedUserAgent,
+             customDeviceID: resolvedDeviceID,
+@@ -151,27 +213,59 @@ public actor AnisetteConfigManager {
+             customSerialNumber: resolvedSerialNumber,
+             customRoutingInfo: resolvedRoutingInfo
+         )
++        if regeneratedSerialNumber {
++            // The stored value is missing or was retired by Apple. Drop the
++            // old ADI blob/provisioning files, then persist the new serial so
++            // every subsequent provisioning and login request uses it.
++            clearProvisioningStateForSerialChange()
++            persistConfig(config)
++        }
++        return config
+     }
  
      public func makeRequestHeaders() -> AnisetteRequestHeaders {
          let config = loadConfig()
@@ -113,46 +202,48 @@ index 161f608..2003d34 100644
      }
      
      public func saveConfig(_ config: AnisetteConfig) {
++        let previousSerialNumber = storedSerialNumber()
 +        var normalized = config
 +        normalized.clientInfo = Constants.Anisette.normalizeClientInfo(config.clientInfo)
 +        normalized.userAgent = Constants.Anisette.resolvedUserAgent(config.userAgent)
-+        normalized.customSerialNumber = Constants.Anisette.resolvedSerialNumber(config.customSerialNumber)
++        if Constants.Anisette.isValidSerialNumber(config.customSerialNumber) {
++            normalized.customSerialNumber = Constants.Anisette.resolvedSerialNumber(config.customSerialNumber)
++        } else {
++            normalized.customSerialNumber = Self.generateDeviceSerialNumber()
++        }
 +        if let xcode = config.customXcodeVersion, !xcode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
 +            normalized.customXcodeVersion = Constants.Anisette.resolvedXcodeVersion(xcode)
 +        }
++        if previousSerialNumber != normalized.customSerialNumber {
++            // ADI blobs are bound to the serial number they were provisioned
++            // with; a serial change must force fresh provisioning.
++            clearProvisioningStateForSerialChange()
++        }
++        persistConfig(normalized)
++    }
++
++    private func persistConfig(_ config: AnisetteConfig) {
          let encoder = Foundation.JSONEncoder()
          encoder.outputFormatting = .prettyPrinted
--        if let data = try? encoder.encode(config) {
-+        if let data = try? encoder.encode(normalized) {
-             try? data.write(to: configFileURL, options: .atomic)
-         }
-         let ud = UserDefaults.standard
--        ud.customAnisetteClientInfo   = config.clientInfo
--        ud.customAnisetteUserAgent    = config.userAgent
--        ud.customAnisetteDeviceID     = config.customDeviceID
--        ud.customAnisetteLocalUserID  = config.customLocalUserID
--        ud.customAnisetteLocale       = config.customLocale
--        ud.customAnisetteTimeZone     = config.customTimeZone
--        ud.customAnisetteXcodeVersion = config.customXcodeVersion
--        ud.customAnisetteSerialNumber = config.customSerialNumber
--        ud.customAnisetteRoutingInfo  = config.customRoutingInfo
-+        ud.customAnisetteClientInfo   = normalized.clientInfo
-+        ud.customAnisetteUserAgent    = normalized.userAgent
-+        ud.customAnisetteDeviceID     = normalized.customDeviceID
-+        ud.customAnisetteLocalUserID  = normalized.customLocalUserID
-+        ud.customAnisetteLocale       = normalized.customLocale
-+        ud.customAnisetteTimeZone     = normalized.customTimeZone
-+        ud.customAnisetteXcodeVersion = normalized.customXcodeVersion
-+        ud.customAnisetteSerialNumber = normalized.customSerialNumber
-+        ud.customAnisetteRoutingInfo  = normalized.customRoutingInfo
-     }
-     
-     public func importFromFile(url: URL) throws -> AnisetteConfig {
+         if let data = try? encoder.encode(config) {
 diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
-index bd62860..e4601a0 100644
+index bd62860..5147cdb 100644
 --- a/SideStore/Core/Anisette/AnisetteProvider.swift
 +++ b/SideStore/Core/Anisette/AnisetteProvider.swift
-@@ -60,6 +60,10 @@ enum AnisetteProvider {
+@@ -31,9 +31,11 @@ enum AnisetteProvider {
+         let startIndex = servers.firstIndex(where: { $0.absoluteString == lastServer }) ?? 0
+ 
+         let provider = SideSign.AnisetteDataManager.shared
++        // makeRequestHeaders() runs the retired-serial migration first so the
++        // existing ADI blob is read only after stale state has been cleared.
++        let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
+         let existingBlob = AnisetteConfigManager.shared.anisetteAdiBlob.flatMap { Data(base64Encoded: $0) }
+         let identifier = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
+-        let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
+ 
+         let (anisetteData, newAdiBlob) = try await provider.fetchAnisetteDataWithFailover(
+             servers: UserDefaults.standard.disableAnisetteRotation ? [servers[startIndex]] : servers,
+@@ -60,6 +62,10 @@ enum AnisetteProvider {
              onSuccess: { successfulServer in
                  UserDefaults.standard.menuAnisetteURL = successfulServer.absoluteString
                  debugLog("[AnisetteProvider] Successfully fetched Anisette data from \(successfulServer.absoluteString)")
@@ -164,10 +255,29 @@ index bd62860..e4601a0 100644
          )
  
 diff --git a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
-index 03cc650..6b49254 100644
+index 03cc650..c5e7d26 100644
 --- a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
 +++ b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
-@@ -70,7 +70,11 @@ public actor OnDeviceAnisetteManager {
+@@ -46,6 +46,9 @@ public actor OnDeviceAnisetteManager {
+     public func fetchAnisetteData() async throws -> ALTAnisetteData {
+         debugLog("[OnDeviceAnisetteManager] [Fetch] Fetching on-device Anisette headers...")
+ 
++        // makeRequestHeaders() runs the retired-serial migration first so the
++        // existing ADI blob is read only after stale state has been cleared.
++        let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
+         let identifierUUID = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
+ 
+         var existingAdiPbData: Data? = nil
+@@ -58,8 +61,6 @@ public actor OnDeviceAnisetteManager {
+             debugLog("[OnDeviceAnisetteManager] [Fetch] No existing adi.pb in Keychain -> local in-memory provisioning will be performed")
+         }
+ 
+-        let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
+-
+         let sourceURLString = UserDefaults.standard.menuAnisetteList.isEmpty ? AnisetteServersManager.defaultSource : UserDefaults.standard.menuAnisetteList
+         let sourceURL = URL(string: sourceURLString) ?? AppConstants.Anisette.defaultODAMetadataURL
+         let fallbackURL = AppConstants.Anisette.defaultODAMetadataURL
+@@ -70,7 +71,11 @@ public actor OnDeviceAnisetteManager {
              mode: mode,
              identifier: identifierUUID,
              existingAdiBlob: existingAdiPbData,
