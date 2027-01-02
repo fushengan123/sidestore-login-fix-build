@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build SideStore 0.7.0-20261227.2+6c257acf
+    name: Build SideStore 0.7.0-20270102.1+6c257acf
     runs-on: macos-latest
     timeout-minutes: 180
 
@@ -43,7 +43,7 @@ jobs:
           tar -xzf "$GITHUB_WORKSPACE/anisettekit.tar.gz" -C src/Dependencies/AnisetteKit --strip-components=1
           test -f src/Dependencies/AnisetteKit/Package.swift
           grep -q 'path: "../AnisetteKit"' src/Dependencies/SideSign/Package.swift
-          grep -q 'MARKETING_VERSION = 0.7.0-20261227.2+6c257acf' src/Build.xcconfig
+          grep -q 'MARKETING_VERSION = 0.7.0-20270102.1+6c257acf' src/Build.xcconfig
           git -C src diff --check
           git -C src/Dependencies/SideSign diff --check
 
@@ -82,7 +82,7 @@ jobs:
           echo "Version: $VERSION"
           echo "MinimumOSVersion: $MIN_OS"
           test "$BUNDLE_ID" = "com.SideStore.SideStore"
-          test "$VERSION" = "0.7.0-20261227.2+6c257acf"
+          test "$VERSION" = "0.7.0-20270102.1+6c257acf"
           test "$MIN_OS" = "15.0"
 
           for marker in \
@@ -107,7 +107,12 @@ jobs:
           grep -q 'X-Xcode-Version' Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift
           grep -q 'X-Xcode-Version' Dependencies/SideSign/Sources/DeveloperPortal/DeveloperPortalAPI.swift
           grep -q '"capp": Constants.Anisette.clientAppName' Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift
-          grep -q 'defaultSerialNumber   = "C02000000000"' Dependencies/SideSign/Sources/Constants.swift
+          grep -q 'defaultSerialNumber   = "C02000010000"' Dependencies/SideSign/Sources/Constants.swift
+          grep -q 'retiredSerialNumbers: Set<String> = \["0", "C02000000000"\]' Dependencies/SideSign/Sources/Constants.swift
+          grep -q 'generateDeviceSerialNumber' SideStore/Core/Anisette/AnisetteConfigManager.swift
+          grep -q 'clearProvisioningStateForSerialChange' SideStore/Core/Anisette/AnisetteConfigManager.swift
+          grep -q 'defaultSerialNumber   = "C02000010000"' Dependencies/AnisetteKit/Sources/Constants.swift
+          grep -q 'AnisetteDataManager.shared.clearCache()' SideStore/Core/Anisette/AnisetteConfigManager.swift
           grep -q 'defaultXcodeVersion   = "27.0 (27A5218g)"' Dependencies/SideSign/Sources/Constants.swift
           grep -q 'existingAdiBlob: nil' Dependencies/SideSign/Sources/Anisette/AnisetteDataManager.swift
           grep -q 'onInvalidateAdiBlob' Dependencies/SideSign/Sources/Anisette/AnisetteDataManager.swift
@@ -137,7 +142,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="sidestore-login-fix-$(date -u +%Y%m%d-%H%M%S)"
-          NOTES=$(printf 'SideStore source build with full Apple login validation fix.\n\n- Xcode client identity headers + cpd capp\n- C02000000000 serial fallback in login, 2FA and provisioning\n- Vendored AnisetteKit with raw header serialization\n- -45061 stale adi.pb invalidation and automatic reprovisioning\n- Mac OS X 27.2.1 profile and Xcode 27.0 identity\n- Version: 0.7.0-20261227.2+6c257acf\n\nSHA256:\n```\n%s\n```\n' "$(cat SideStore-login-fix.ipa.sha256)")
+          NOTES=$(printf 'SideStore source build with full Apple login validation fix.\n\n- Retired C02000000000 (rejected by Apple since 2027-01-01) auto-migrated to a per-device C020 + 8 character serial\n- Stale adi.pb and provisioning files cleared whenever the serial changes\n- C02000010000 fallback in login, 2FA and provisioning\n- Xcode client identity headers + cpd capp\n- Vendored AnisetteKit with raw header serialization\n- -45061 stale adi.pb invalidation and automatic reprovisioning\n- Mac OS X 27.2.1 profile and Xcode 27.0 identity\n- Version: 0.7.0-20270102.1+6c257acf\n\nSHA256:\n```\n%s\n```\n' "$(cat SideStore-login-fix.ipa.sha256)")
           gh release create "$TAG" SideStore-login-fix.ipa SideStore-login-fix.ipa.sha256 \
             --repo "$GITHUB_REPOSITORY" \
             --title "SideStore $TAG" \
