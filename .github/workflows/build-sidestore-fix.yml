@@ -1,40 +1,51 @@
-# 放到你自己的 GitHub 仓库：.github/workflows/build-sidestore-fix.yml
-# 作用：在 GitHub 的 macOS runner 上拉取 SideStore develop 源码，
-#      给 SideSign 子模块打上 Apple 登录客户端身份补丁（-20970 / 503 / -29004），
-#      编译出可直接安装的 SideStore-login-fix.ipa，并发布到 Releases。
-# 不需要你自己的签名证书，也不需要把 SideStore 源码复制进你的仓库。
-
-name: Build SideStore Login-Fix IPA
+name: Build SideStore Full Login-Fix IPA
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: sidestore-full-login-fix
+  cancel-in-progress: false
+
 jobs:
   build:
+    name: Build SideStore 0.7.0-20261227.2+6c257acf
     runs-on: macos-latest
+    timeout-minutes: 180
+
     steps:
-      - name: Checkout upstream SideStore with submodules
+      - name: Checkout build recipes
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned SideStore source with submodules
         uses: actions/checkout@v4
         with:
           repository: SideStore/SideStore
-          ref: develop
+          ref: a6cb0e7b5cbe8ab5feef2a357dc9a6bdd6ad5aa0
           path: src
           submodules: recursive
           fetch-depth: 1
 
-      - name: Apply Apple ID login client-identity fix to SideSign
-        working-directory: src/Dependencies/SideSign
-        env:
-          PATCH_B64: "ZGlmZiAtLWdpdCBhL1NvdXJjZXMvQW5pc2V0dGUvQW5pc2V0dGVEYXRhTWFuYWdlci5zd2lmdCBiL1NvdXJjZXMvQW5pc2V0dGUvQW5pc2V0dGVEYXRhTWFuYWdlci5zd2lmdAppbmRleCA4YzY0NDg1Li45NmI5ZWYzIDEwMDY0NAotLS0gYS9Tb3VyY2VzL0FuaXNldHRlL0FuaXNldHRlRGF0YU1hbmFnZXIuc3dpZnQKKysrIGIvU291cmNlcy9BbmlzZXR0ZS9BbmlzZXR0ZURhdGFNYW5hZ2VyLnN3aWZ0CkBAIC00MzYsMTEgKzQzNiwyMiBAQCBwdWJsaWMgZmluYWwgY2xhc3MgQW5pc2V0dGVEYXRhTWFuYWdlcjogQHVuY2hlY2tlZCBTZW5kYWJsZSB7CiAgICAgICAgIGxldCBjbGllbnRJbmZvID0gaGVhZGVycz8uY2xpZW50SW5mbyA/PyBDb25zdGFudHMuQW5pc2V0dGUuZGVmYXVsdENsaWVudEluZm8KICAgICAgICAgbGV0IGNsaWVudCA9IHRyeSBhd2FpdCBnZXRDbGllbnQoZm9yOiByZXNvbHZlZE1vZGUsIGNsaWVudEluZm86IGNsaWVudEluZm8pCiAKKyAgICAgICAgdmFyIHVwZGF0ZWRIZWFkZXJzID0gaGVhZGVycyA/PyBBbmlzZXR0ZVJlcXVlc3RIZWFkZXJzKCkKKyAgICAgICAgaWYKKyAgICAgICAgICAgIGxldCBzZXJpYWxOdW1iZXIgPSBoZWFkZXJzPy5zZXJpYWxOdW1iZXIsCisgICAgICAgICAgICAhc2VyaWFsTnVtYmVyLmlzRW1wdHksCisgICAgICAgICAgICBzZXJpYWxOdW1iZXIgIT0gIjAiCisgICAgICAgIHsKKyAgICAgICAgICAgIHVwZGF0ZWRIZWFkZXJzLnNlcmlhbE51bWJlciA9IHNlcmlhbE51bWJlcgorICAgICAgICB9IGVsc2UgeworICAgICAgICAgICAgdXBkYXRlZEhlYWRlcnMuc2VyaWFsTnVtYmVyID0gQ29uc3RhbnRzLkFuaXNldHRlLmRlZmF1bHRTZXJpYWxOdW1iZXIKKyAgICAgICAgfQorCiAgICAgICAgIGRvIHsKICAgICAgICAgICAgIGxldCAocmF3SGVhZGVycywgbmV3QmxvYikgPSB0cnkgYXdhaXQgY2xpZW50LmdldEFuaXNldHRlRGF0YSgKICAgICAgICAgICAgICAgICBpZGVudGlmaWVyOiBpZGVudGlmaWVyLAogICAgICAgICAgICAgICAgIHN0b3JhZ2U6IC5tZW1vcnkoZXhpc3RpbmdCbG9iOiBleGlzdGluZ0FkaUJsb2IpLAotICAgICAgICAgICAgICAgIGhlYWRlcnM6IGhlYWRlcnMKKyAgICAgICAgICAgICAgICBoZWFkZXJzOiB1cGRhdGVkSGVhZGVycwogICAgICAgICAgICAgKQogCiAgICAgICAgICAgICBsZXQgYW5pc2V0dGVEYXRhID0gdHJ5IFNlbGYudmFsaWRhdGVBbmRDcmVhdGVBbmlzZXR0ZURhdGEoZnJvbTogcmF3SGVhZGVycykKZGlmZiAtLWdpdCBhL1NvdXJjZXMvQ29uc3RhbnRzLnN3aWZ0IGIvU291cmNlcy9Db25zdGFudHMuc3dpZnQKaW5kZXggNTNkMzA3MC4uYjNjZTFjNiAxMDA2NDQKLS0tIGEvU291cmNlcy9Db25zdGFudHMuc3dpZnQKKysrIGIvU291cmNlcy9Db25zdGFudHMuc3dpZnQKQEAgLTEyNiw4ICsxMjYsMTEgQEAgcHVibGljIGVudW0gQ29uc3RhbnRzIHsKICAgICB9CiAKICAgICBwdWJsaWMgZW51bSBBbmlzZXR0ZSB7Ci0gICAgICAgIHB1YmxpYyBzdGF0aWMgbGV0IGRlZmF1bHRDbGllbnRJbmZvICAgICA9IEFuaXNldHRlQ29uc3RhbnRzLmRlZmF1bHRDbGllbnRJbmZvCi0gICAgICAgIHB1YmxpYyBzdGF0aWMgbGV0IGRlZmF1bHRVc2VyQWdlbnQgICAgICA9IEFuaXNldHRlQ29uc3RhbnRzLmRlZmF1bHRVc2VyQWdlbnQKKyAgICAgICAgcHVibGljIHN0YXRpYyBsZXQgZGVmYXVsdENsaWVudEluZm8gICAgID0gIjxNYWNCb29rUHJvMTMsMz4gPE1hYyBPUyBYOzI3LjI7MjZCMTIzPiA8Y29tLmFwcGxlLkF1dGhLaXQvMSAoY29tLmFwcGxlLmFrZC8xLjApPiIKKyAgICAgICAgcHVibGljIHN0YXRpYyBsZXQgZGVmYXVsdFVzZXJBZ2VudCAgICAgID0gImFrZC8xLjAgQ0ZOZXR3b3JrLzgxMS41LjQgRGFyd2luLzE2LjcuMCIKKyAgICAgICAgcHVibGljIHN0YXRpYyBsZXQgY2xpZW50QXBwTmFtZSAgICA9ICJYY29kZSIKKyAgICAgICAgcHVibGljIHN0YXRpYyBsZXQgY2xpZW50QnVuZGxlSUQgICA9ICJjb20uYXBwbGUuZHQuWGNvZGUiCisgICAgICAgIHB1YmxpYyBzdGF0aWMgbGV0IGRlZmF1bHRTZXJpYWxOdW1iZXIgID0gIkMwMjAwMDAwMDAwMCIKIAogICAgICAgICBwdWJsaWMgZW51bSBVUkxzIHsKICAgICAgICAgICAgIHB1YmxpYyBzdGF0aWMgbGV0IGdyYW5kU2xhbUxvb2t1cCAgID0gQW5pc2V0dGVDb25zdGFudHMuVVJMcy5ncmFuZFNsYW1Mb29rdXAKZGlmZiAtLWdpdCBhL1NvdXJjZXMvRGV2ZWxvcGVyUG9ydGFsL0F1dGhlbnRpY2F0aW9uLnN3aWZ0IGIvU291cmNlcy9EZXZlbG9wZXJQb3J0YWwvQXV0aGVudGljYXRpb24uc3dpZnQKaW5kZXggMGI4ZTBmMi4uODVlMDNmNyAxMDA2NDQKLS0tIGEvU291cmNlcy9EZXZlbG9wZXJQb3J0YWwvQXV0aGVudGljYXRpb24uc3dpZnQKKysrIGIvU291cmNlcy9EZXZlbG9wZXJQb3J0YWwvQXV0aGVudGljYXRpb24uc3dpZnQKQEAgLTMzLDYgKzMzLDcgQEAgcHVibGljIGV4dGVuc2lvbiBEZXZlbG9wZXJQb3J0YWwgewogICAgICAgICAgICAgInBiZSI6IGZhbHNlLAogICAgICAgICAgICAgInBya2dlbiI6IHRydWUsCiAgICAgICAgICAgICAic3ZjdCI6IGN1c3RvbUhlYWRlcnMuZ3JhbmRTbGFtLnNlcnZpY2UsCisgICAgICAgICAgICAiY2FwcCI6IENvbnN0YW50cy5BbmlzZXR0ZS5jbGllbnRBcHBOYW1lLAogICAgICAgICAgICAgImxvYyI6IGFuaXNldHRlRGF0YS5sb2NhbGUsCiAgICAgICAgICAgICAiWC1BcHBsZS1Mb2NhbGUiOiBhbmlzZXR0ZURhdGEubG9jYWxlLAogICAgICAgICAgICAgIlgtQXBwbGUtSS1NRCI6IGFuaXNldHRlRGF0YS5vbmVUaW1lUGFzc3dvcmQsCkBAIC00MSw2ICs0Miw4IEBAIHB1YmxpYyBleHRlbnNpb24gRGV2ZWxvcGVyUG9ydGFsIHsKICAgICAgICAgICAgICJYLUFwcGxlLUktTUQtTFUiOiBhbmlzZXR0ZURhdGEubG9jYWxVc2VySUQsCiAgICAgICAgICAgICAiWC1BcHBsZS1JLU1ELVJJTkZPIjogYW5pc2V0dGVEYXRhLnJvdXRpbmdJbmZvLAogICAgICAgICAgICAgIlgtQXBwbGUtSS1TUkwtTk8iOiBhbmlzZXR0ZURhdGEuc2VyaWFsTnVtYmVyLAorICAgICAgICAgICAgIlgtQXBwbGUtQ2xpZW50LUFwcC1OYW1lIjogQ29uc3RhbnRzLkFuaXNldHRlLmNsaWVudEFwcE5hbWUsCisgICAgICAgICAgICAiWC1BcHBsZS1JLUNsaWVudC1CdW5kbGUtSWQiOiBDb25zdGFudHMuQW5pc2V0dGUuY2xpZW50QnVuZGxlSUQsCiAgICAgICAgICAgICAiWC1BcHBsZS1JLUNsaWVudC1UaW1lIjogYW5pc2V0dGVEYXRhLmNsaWVudFRpbWUsCiAgICAgICAgICAgICAiWC1BcHBsZS1JLVRpbWVab25lIjogYW5pc2V0dGVEYXRhLnRpbWVab25lCiAgICAgICAgIF0KQEAgLTMyMCw2ICszMjMsOCBAQCBwdWJsaWMgZXh0ZW5zaW9uIERldmVsb3BlclBvcnRhbCB7CiAgICAgICAgIGxldCBoZWFkZXJzOiBbU3RyaW5nOiBTdHJpbmddID0gWwogICAgICAgICAgICAgIkNvbnRlbnQtVHlwZSI6ICJ0ZXh0L3gteG1sLXBsaXN0IiwKICAgICAgICAgICAgICJYLU1NZS1DbGllbnQtSW5mbyI6IGFuaXNldHRlRGF0YS5jbGllbnRJbmZvLAorICAgICAgICAgICAgIlgtQXBwbGUtQ2xpZW50LUFwcC1OYW1lIjogQ29uc3RhbnRzLkFuaXNldHRlLmNsaWVudEFwcE5hbWUsCisgICAgICAgICAgICAiWC1BcHBsZS1JLUNsaWVudC1CdW5kbGUtSWQiOiBDb25zdGFudHMuQW5pc2V0dGUuY2xpZW50QnVuZGxlSUQsCiAgICAgICAgICAgICAiQWNjZXB0IjogIiovKiIsCiAgICAgICAgICAgICAiVXNlci1BZ2VudCI6IGguZ3JhbmRTbGFtLnVzZXJBZ2VudCwKICAgICAgICAgICAgICJDb25uZWN0aW9uIjogImNsb3NlIgpAQCAtOTE4LDYgKzkyMyw4IEBAIHB1YmxpYyBleHRlbnNpb24gRGV2ZWxvcGVyUG9ydGFsIHsKICAgICAgICAgICAgICJYLUFwcGxlLUktQ2xpZW50LVRpbWUiOiBhLmNsaWVudFRpbWUsCiAgICAgICAgICAgICAiWC1BcHBsZS1Mb2NhbGUiOiBhLmxvY2FsZSwKICAgICAgICAgICAgICJYLUFwcGxlLUktVGltZVpvbmUiOiBhLnRpbWVab25lLAorICAgICAgICAgICAgIlgtQXBwbGUtQ2xpZW50LUFwcC1OYW1lIjogQ29uc3RhbnRzLkFuaXNldHRlLmNsaWVudEFwcE5hbWUsCisgICAgICAgICAgICAiWC1BcHBsZS1JLUNsaWVudC1CdW5kbGUtSWQiOiBDb25zdGFudHMuQW5pc2V0dGUuY2xpZW50QnVuZGxlSUQsCiAgICAgICAgICAgICAiQ29ubmVjdGlvbiI6ICJjbG9zZSIKICAgICAgICAgXQogICAgICAgICBoZWFkZXJzLmZvckVhY2ggeyByZXF1ZXN0LnNldFZhbHVlKCQxLCBmb3JIVFRQSGVhZGVyRmllbGQ6ICQwKSB9Cg=="
+      - name: Verify pinned SideSign submodule
         run: |
-          python3 -c 'import base64, os; open("/tmp/sidestore-login-fix.patch", "wb").write(base64.b64decode(os.environ["PATCH_B64"]))'
-          git apply --whitespace=nowarn /tmp/sidestore-login-fix.patch
-          git diff --stat
+          set -euo pipefail
+          test "$(git -C src/Dependencies/SideSign rev-parse HEAD)" = "752d1ef602aa792a432ffa1e71646dc1ecf7363c"
+
+      - name: Apply SideStore, SideSign and vendored AnisetteKit fixes
+        run: |
+          set -euo pipefail
+          git -C src apply --whitespace=nowarn "$GITHUB_WORKSPACE/sidestore-root.patch"
+          git -C src/Dependencies/SideSign apply --whitespace=nowarn "$GITHUB_WORKSPACE/sidesign.patch"
+          mkdir -p src/Dependencies/AnisetteKit
+          tar -xzf "$GITHUB_WORKSPACE/anisettekit.tar.gz" -C src/Dependencies/AnisetteKit --strip-components=1
+          test -f src/Dependencies/AnisetteKit/Package.swift
+          grep -q 'path: "../AnisetteKit"' src/Dependencies/SideSign/Package.swift
+          grep -q 'MARKETING_VERSION = 0.7.0-20261227.2+6c257acf' src/Build.xcconfig
+          git -C src diff --check
+          git -C src/Dependencies/SideSign diff --check
 
       - name: Select latest stable Xcode
         uses: maxim-lobanov/setup-xcode@v1
@@ -46,21 +57,63 @@ jobs:
 
       - name: Build SideStore IPA
         working-directory: src
-        run: |
-          python3 scripts/ci/workflow.py build
+        run: python3 scripts/ci/workflow.py build
 
-      - name: Rename IPA and compute SHA256
+      - name: Verify IPA and fix markers
         working-directory: src
         run: |
+          set -euo pipefail
+          test -s SideStore.ipa
+          unzip -tq SideStore.ipa
           mv SideStore.ipa SideStore-login-fix.ipa
           shasum -a 256 SideStore-login-fix.ipa | tee SideStore-login-fix.ipa.sha256
           ls -lh SideStore-login-fix.ipa
+
+          rm -rf /tmp/sscheck && mkdir -p /tmp/sscheck
+          unzip -qo SideStore-login-fix.ipa -d /tmp/sscheck
+          APP=/tmp/sscheck/Payload/SideStore.app
+          BIN="$APP/SideStore"
+          test -x "$BIN"
+
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
+          MIN_OS=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")
+          echo "Bundle ID: $BUNDLE_ID"
+          echo "Version: $VERSION"
+          echo "MinimumOSVersion: $MIN_OS"
+          test "$BUNDLE_ID" = "com.SideStore.SideStore"
+          test "$VERSION" = "0.7.0-20261227.2+6c257acf"
+          test "$MIN_OS" = "15.0"
+
+          for marker in \
+            'X-Apple-I-Client-Bundle-Id' \
+            'X-Apple-Client-App-Name' \
+            'X-Apple-App-Info' \
+            'X-Xcode-Version' \
+            'X-Apple-I-SRL-NO' \
+            'com.apple.dt.Xcode' \
+            'com.apple.gs.xcode.auth' \
+            'MacBookPro17,1' \
+            'Mac OS X;27.2.1;26B131' \
+            'akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0' \
+            '27.0 (27A5218g)' \
+            'C02000000000' \
+            'capp' \
+            '-45061'; do
+            if ! grep -aq "$marker" "$BIN"; then
+              echo "Missing marker: $marker" >&2
+              exit 1
+            fi
+          done
+          echo "All identity, profile, serial and -45061 markers are present in SideStore binary."
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: SideStore-login-fix-ipa
-          path: src/SideStore-login-fix.ipa
+          path: |
+            src/SideStore-login-fix.ipa
+            src/SideStore-login-fix.ipa.sha256
 
       - name: Upload build logs on failure
         if: failure()
@@ -74,9 +127,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="login-fix-$(date -u +%Y%m%d-%H%M%S)"
-          NOTES=$(printf 'SideStore develop + SideSign PR #17 login fix.\n\n- capp / X-Apple-Client-App-Name / X-Apple-I-Client-Bundle-Id\n- Mac OS X client info + serial C02000000000\n\nSHA256:\n```\n%s\n```\n' "$(cat SideStore-login-fix.ipa.sha256)")
-          gh release create "$TAG" SideStore-login-fix.ipa \
+          set -euo pipefail
+          TAG="sidestore-login-fix-$(date -u +%Y%m%d-%H%M%S)"
+          NOTES=$(printf 'SideStore source build with full Apple login validation fix.\n\n- Xcode client identity headers + cpd capp\n- C02000000000 serial fallback in login, 2FA and provisioning\n- Vendored AnisetteKit with raw header serialization\n- -45061 stale adi.pb invalidation and automatic reprovisioning\n- Mac OS X 27.2.1 profile and Xcode 27.0 identity\n- Version: 0.7.0-20261227.2+6c257acf\n\nSHA256:\n```\n%s\n```\n' "$(cat SideStore-login-fix.ipa.sha256)")
+          gh release create "$TAG" SideStore-login-fix.ipa SideStore-login-fix.ipa.sha256 \
             --repo "$GITHUB_REPOSITORY" \
-            --title "SideStore login-fix IPA $TAG" \
+            --title "SideStore $TAG" \
             --notes "$NOTES"
