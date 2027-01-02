@@ -322,10 +322,10 @@ index 26c596a..168aed8 100644
      }
  
 diff --git a/Sources/Constants.swift b/Sources/Constants.swift
-index 53d3070..188b40d 100644
+index 53d3070..ae81abd 100644
 --- a/Sources/Constants.swift
 +++ b/Sources/Constants.swift
-@@ -126,8 +126,67 @@ public enum Constants {
+@@ -126,8 +126,75 @@ public enum Constants {
      }
  
      public enum Anisette {
@@ -337,15 +337,23 @@ index 53d3070..188b40d 100644
 +        public static let clientBundleID        = "com.apple.dt.Xcode"
 +        public static let clientAppInfo         = "com.apple.gs.xcode.auth"
 +        public static let defaultXcodeVersion   = "27.0 (27A5218g)"
-+        public static let defaultSerialNumber   = "C02000000000"
++        // Apple started refusing C02000000000 on 2027-01-01 (-20970). Use the
++        // replacement serial confirmed by SideInstaller 2.7.5 / iLoader 2.4.9.
++        public static let defaultSerialNumber   = "C02000010000"
++        public static let retiredSerialNumbers: Set<String> = ["0", "C02000000000"]
 +
 +        public static func normalizeClientInfo(_ value: String) -> String {
 +            value.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
 +        }
 +
-+        public static func resolvedSerialNumber(_ value: String?) -> String {
++        public static func isValidSerialNumber(_ value: String?) -> Bool {
 +            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-+            if trimmed.isEmpty || trimmed == "0" {
++            return !trimmed.isEmpty && !retiredSerialNumbers.contains(trimmed)
++        }
++
++        public static func resolvedSerialNumber(_ value: String?) -> String {
++            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
++                  isValidSerialNumber(trimmed) else {
 +                return defaultSerialNumber
 +            }
 +            return trimmed
